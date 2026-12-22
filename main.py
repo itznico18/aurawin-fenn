@@ -24,7 +24,7 @@ DEFAULTS = {
     "haze": 0.5, "bumps": 0.6, "halo_mode": "Ring",
     "length": 0.6, "pullback": 0.5, "display_mode": "While playing",
     "performance": "Smooth", "fps": 60, "renderer_version": 3,
-    "corner_radius": 0, "edge_inset": 0,
+    "corner_radius": 0, "edge_inset": 0, "disabled_displays": [],
 }
 state = dict(DEFAULTS)
 saved = app.load("settings", {})
@@ -36,6 +36,7 @@ if settings_migrated:
     state["performance"] = "Smooth"
     state["fps"] = 60
     state["renderer_version"] = 3
+state["halo_mode"] = "Ring"
 try:
     state["fps"] = min(120.0, max(8.0, float(state["fps"])))
 except (TypeError, ValueError):
@@ -57,12 +58,33 @@ album_palette_title = ""
 RAINBOW_PALETTE = ["#%02X%02X%02X" % tuple(int(c * 255) for c in colorsys.hsv_to_rgb(i / 7.0, 1.0, 0.5)) for i in range(7)]
 audio_level = 0.0
 last_music_activity = time.monotonic()
+
+
 audio_meter = None
 audio_spectrum_capture = None
 audio_spectrum = [0.0] * 64
 smoothed_spectrum = [0.0] * 64
 visual = {"body": 0.0, "presence": 0.0, "slow_bass": 0.0, "flash": 0.0,
-          "beat": 0.0, "flow": 0.0, "flow_v": 0.02, "spin_phase": 0.0, "spin_boost": 0.0, "last": time.monotonic()}
+          "beat": 0.0, "flow": 0.0, "flow_v": 0.02, "spin_phase": 0.0, "spin_boost": 0.0, "retract": 0.0, "last": time.monotonic()}
+visual["had_audio"] = False
+
+try:
+    retract_api = ctypes.WinDLL(os.path.join(os.path.dirname(__file__), "halo_retract.dll"))
+    retract_api.AuraApplyRetraction.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint,
+                                                ctypes.c_float, ctypes.c_float]
+    retract_api.AuraApplyRetraction.restype = None
+except OSError as exc:
+    retract_api = None
+    app.log("Halo edge fade unavailable: " + str(exc), "warn")
+
+
+def apply_halo_retraction(overlay):
+    amount = visual["retract"]
+    if amount <= 0.0 or retract_api is None:
+        return int(255 * (1.0 - amount)) if retract_api is None else 255
+    retract_api.AuraApplyRetraction(overlay.bits, overlay.width, overlay.height,
+                                    amount, state["edge_inset"] * overlay.scale)
+    return 255
 last_scan = 0.0
 overlay_error_reported = False
 audio_error_reported = False
@@ -1061,11 +1083,11 @@ class EdgeOverlay:
                 | ((g * alpha // 255) << 8) | (b * alpha // 255))
         self.words[y * self.width + x] = word
 
-    def present(self):
+    def present(self, opacity=255):
         dst = POINT(self.monitor["x"], self.monitor["y"])
         size = SIZE(self.screen_width, self.screen_height)
         src = POINT(0, 0)
-        blend = BLENDFUNCTION(0, 0, 255, self.AC_SRC_ALPHA)
+        blend = BLENDFUNCTION(0, 0, opacity, self.AC_SRC_ALPHA)
         # GDI+ bilinear upscaling matches AuraWin/WPF and keeps the premultiplied
         # edge pixels soft instead of exposing the reduced render-surface grid.
         # SourceCopy replaces the full destination image, so clearing it first
@@ -1082,12 +1104,12 @@ class EdgeOverlay:
         if not ok:
             raise OSError(ctypes.get_last_error(), "UpdateLayeredWindow failed")
 
-    def present_gpu(self):
+    def present_gpu(self, opacity=255):
         """Present the native-resolution D3D11 readback without the GDI+ resize pass."""
         dst = POINT(self.monitor["x"], self.monitor["y"])
         size = SIZE(self.screen_width, self.screen_height)
         src = POINT(0, 0)
-        blend = BLENDFUNCTION(0, 0, 255, self.AC_SRC_ALPHA)
+        blend = BLENDFUNCTION(0, 0, opacity, self.AC_SRC_ALPHA)
         screen_dc = self.user32.GetDC(None)
         ok = self.user32.UpdateLayeredWindow(self.hwnd, screen_dc, ctypes.byref(dst), ctypes.byref(size),
             self.memdc, ctypes.byref(src), 0, ctypes.byref(blend), self.ULW_ALPHA)
@@ -1159,11 +1181,17 @@ class EdgeOverlayManager:
 
     def _sync_monitors(self):
         live = {m["name"]: m for m in enum_monitors()}
+        changed = self.monitors != live
         self.monitors = live
         self.last_monitor_scan = time.monotonic()
         for gone in set(self.windows) - set(live):
             self.windows.pop(gone).close()
+        disabled = state.get("disabled_displays", [])
+        for name in set(self.windows) & set(disabled):
+            self.windows.pop(name).close()
         for name, monitor in live.items():
+            if name in disabled:
+                continue
             if name not in self.windows:
                 self.windows[name] = EdgeOverlay(monitor)
             elif self.windows[name].monitor != monitor:
@@ -1180,6 +1208,8 @@ class EdgeOverlayManager:
                     app.log("Direct3D 11 compute renderer initialized on " + adapter_name.value, "info")
                 else:
                     app.log("Direct3D 11 initialization failed (HRESULT %08X); using CPU renderer" % (hr & 0xFFFFFFFF), "warn")
+        if changed and page_open:
+            send_page()
 
     @staticmethod
     def _outline_samples(overlay, inset, radius, band):
@@ -1275,13 +1305,8 @@ class EdgeOverlayManager:
         return samples
 
     def _color(self, t, now):
-        mode = state["color_mode"]
-        if mode == "Single color":
-            hex_color = state["color"]
-        elif mode == "Rainbow":
-            hex_color = sample_palette(RAINBOW_PALETTE, t - visual["flow"])
-        else:
-            hex_color = sample_palette(palette, t - visual["flow"])
+        colors = palette_transition["current"] or chosen_palette()
+        hex_color = sample_palette(colors, t - visual["flow"])
         return rgb(rendered_color(hex_color, True))
 
     def render(self, level, now):
@@ -1292,8 +1317,8 @@ class EdgeOverlayManager:
         if now - self.last_monitor_scan >= 1.0:
             self._sync_monitors()
         activity = max(level, visual["presence"], max(smoothed_spectrum, default=0.0))
-        enabled = state["enabled"] and (state["display_mode"] == "Always"
-            or track["playing"] or activity > 0.004)
+        enabled = state["enabled"] and visual["retract"] < 0.999 and (state["display_mode"] == "Always"
+            or track["playing"] or visual["had_audio"] or activity > 0.004)
         if not enabled:
             if self.visible:
                 for overlay in self.windows.values():
@@ -1380,11 +1405,6 @@ class EdgeOverlayManager:
                                          * (0.5 + state["glow"]) * (0.35 + 0.75 * lvl)))
                 depth_g = max(1.0, min(64.0 * overlay.scale, core * 3.0 * (0.6 + 0.5 * height_gain * lvl)))
                 depth_l = max(1.5 * overlay.scale, (3.0 + bass_line_level * 4.5) * overlay.scale)
-                idle_retract = min(1.0, max(0.0, (time.monotonic() - last_music_activity - 10.0) / 6.0))
-                retract_scale = 1.0 - 0.82 * idle_retract
-                depth_h *= retract_scale
-                depth_g *= retract_scale
-                depth_l *= retract_scale
                 col = color_table[i]
                 if state["color_mode"] != "Single color":
                     white = min(0.7, max(0.0, 0.18 + 0.25 * visual["flash"])) * (0.45 + 0.55 * gain)
@@ -1411,12 +1431,12 @@ class EdgeOverlayManager:
                 alpha = int((alpha_table[idx][d0] * (1.0 - mix) + alpha_table[idx][d1] * mix) * coverage)
                 if alpha > 1:
                     overlay.pixel(x, y, colors[idx], alpha)
-            overlay.present()
+            overlay.present(apply_halo_retraction(overlay))
 
     def _render_gpu(self, now):
         if not self.gpu_api or not self.windows or any(not o.gpu_context.value for o in self.windows.values()):
             return False
-        palette_colors = chosen_palette()
+        palette_colors = palette_transition["current"] or chosen_palette()
         rgba = (ctypes.c_float * 16)()
         for i in range(4):
             color = rendered_color(sample_palette(palette_colors, i / 4.0), True)
@@ -1437,7 +1457,7 @@ class EdgeOverlayManager:
                 overlay.gpu_context = ctypes.c_void_p()
                 overlay.gpu_api = None
                 return False
-            overlay.present_gpu()
+            overlay.present_gpu(apply_halo_retraction(overlay))
         return True
 
     def close(self):
@@ -1482,6 +1502,23 @@ def chosen_palette():
     if mode == "Rainbow":
         return ["#FF4F81", "#FFB347", "#B7F34A", "#35D6C5"]
     return palette
+
+
+palette_transition = {"current": None, "start": None, "target": None, "time": 0.0}
+
+
+def update_palette_transition(now):
+    target = tuple(sample_palette(chosen_palette(), i / 4.0) for i in range(4))
+    transition = palette_transition
+    if transition["current"] is None:
+        transition.update(current=target, start=target, target=target, time=now)
+    elif target != transition["target"]:
+        transition.update(start=transition["current"], target=target, time=now)
+    t = min(1.0, max(0.0, (now - transition["time"]) / 1.5))
+    t = t * t * (3.0 - 2.0 * t)
+    transition["current"] = tuple(
+        "#%02X%02X%02X" % tuple(round(a + (b - a) * t) for a, b in zip(rgb(old), rgb(new)))
+        for old, new in zip(transition["start"], transition["target"]))
 
 
 def halo_segment(index, count, now):
@@ -1559,6 +1596,75 @@ def slider(label, key, lo, hi, step=0.05):
     ], align="center")
 
 
+display_menu_open = False
+display_menu_animation = {"started": 0.0, "last": 0.0}
+
+
+def display_choice(msg):
+    global display_menu_open
+    if msg.get("kind") != "click":
+        return
+    eid = msg.get("id")
+    if eid == "identify_displays":
+        identify_displays()
+        return
+    if eid == "display_menu":
+        display_menu_open = not display_menu_open
+        display_menu_animation["started"] = time.monotonic()
+        display_menu_animation["last"] = 0.0
+    elif overlay_manager:
+        names = list(overlay_manager.monitors)
+        if eid == "display_all":
+            state["disabled_displays"] = []
+        else:
+            chosen = next((n for n in names if "display_" + hashlib.sha256(n.encode("utf-8")).hexdigest()[:16] == eid), None)
+            if chosen is None:
+                return
+            state["disabled_displays"] = [n for n in names if n != chosen]
+        display_menu_open = False
+        persist()
+        overlay_manager._sync_monitors()
+    send_page()
+
+
+def identify_displays():
+    monitors = list(overlay_manager.monitors.values()) if overlay_manager else []
+    def show():
+        try:
+            import tkinter as tk
+            root = tk.Tk()
+            root.withdraw()
+            for i, m in enumerate(monitors, 1):
+                win = tk.Toplevel(root)
+                win.overrideredirect(True)
+                win.attributes("-topmost", True)
+                win.configure(bg="#141414")
+                width, height = 160, 160
+                x = m["x"] + (m["w"] - width) // 2
+                y = m["y"] + (m["h"] - height) // 2
+                win.geometry(f"{width}x{height}+0+0")
+                win.update_idletasks()
+                user32 = ctypes.windll.user32
+                user32.GetParent.argtypes = [ctypes.wintypes.HWND]
+                user32.GetParent.restype = ctypes.wintypes.HWND
+                user32.SetWindowPos.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.HWND,
+                    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+                hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
+                user32.SetWindowPos(hwnd, ctypes.wintypes.HWND(-1), x, y, width, height, 0x0010)
+                tk.Label(win, text=str(i), font=("Segoe UI", 76, "bold"),
+                         bg="#141414", fg="white").pack(expand=True, fill="both")
+            root.after(4000, root.destroy)
+            root.mainloop()
+        except Exception as exc:
+            app.log("Display identification unavailable: " + str(exc), "warn")
+    threading.Thread(target=show, daemon=True).start()
+
+
+app.on("identify_displays")(display_choice)
+app.on("display_menu")(display_choice)
+app.on("display_all")(display_choice)
+
+
 def send_page():
     t = dict(track)
     level = audio_level
@@ -1578,8 +1684,6 @@ def send_page():
         ], align="center", gap=8),
         section("Color"),
         fenn.row([text("Palette", "small"), control("chips", "color_mode", state["color_mode"], options=["Track palette", "Rainbow", "Single color"]), fenn.spacer(), control("input", "color", state["color"], hint="#00E5FF", width=120)], align="center", gap=8),
-        section("Halo shape"),
-        fenn.row([text("Style", "small"), control("chips", "halo_mode", state["halo_mode"], options=["Ring", "One stretch"]), fenn.spacer(), text("Display", "small"), control("chips", "display_mode", state["display_mode"], options=["Always", "While playing"])], align="center", gap=8),
         slider("Glow", "glow", 0, 1.43),
         slider("Saturation", "saturation", 0, 3.57, 0.1),
         slider("Thickness", "thickness", 1.5, 22.86, 0.5),
@@ -1597,6 +1701,23 @@ def send_page():
         slider("Frame rate (FPS)", "fps", 8, 120, 1),
         fenn.text("Track palette is sampled from Windows media-session album artwork when available. UI gaps are detected at the screen edge.", size="small", color="dim", wrap=True),
     ]
+    monitors = list(overlay_manager.monitors.values()) if overlay_manager else []
+    if monitors:
+        enabled = [m for m in monitors if m["name"] not in state["disabled_displays"]]
+        selected = "All displays" if len(enabled) == len(monitors) else next(
+            ("Display %d" % i for i, m in enumerate(monitors, 1) if m in enabled), "No displays")
+        choices = [fenn.button("display_all", label="All displays")]
+        for i, monitor in enumerate(monitors, 1):
+            choice = "display_" + hashlib.sha256(monitor["name"].encode("utf-8")).hexdigest()[:16]
+            app.on(choice)(display_choice)
+            choices.append(fenn.button(choice, label="Display %d" % i))
+        elapsed = time.monotonic() - display_menu_animation["started"]
+        visible_count = min(len(choices), max(1, int(elapsed / 0.06) + 1)) if display_menu_open else 0
+        display_views = [section("Displays"), fenn.row([
+            fenn.button("display_menu", label=selected + ("  ◂" if display_menu_open else "  ▸")),
+            *choices[:visible_count], fenn.spacer(), fenn.button("identify_displays", label="Identify")
+        ], align="center", gap=6)]
+        views[5:5] = display_views
     send({"type": "page", "view": fenn.column(views, gap=9, scroll=True)})
 
 
@@ -1658,7 +1779,7 @@ def event(msg):
         send_page()
 
 
-for event_id in ("previous", "play_pause", "next", "refresh", "enabled", "color_mode", "color", "display_mode", "halo_mode", "glow", "saturation", "thickness", "roundness", "haze", "bumps", "speed", "length", "reactivity", "idle", "beat_punch", "performance", "fps", "edge_inset", "corner_radius"):
+for event_id in ("previous", "play_pause", "next", "refresh", "enabled", "color_mode", "color", "display_mode", "glow", "saturation", "thickness", "roundness", "haze", "bumps", "speed", "length", "reactivity", "idle", "beat_punch", "performance", "fps", "edge_inset", "corner_radius"):
     app.on(event_id)(event)
 
 
@@ -1758,6 +1879,7 @@ def update_audio():
     now_clock = time.monotonic()
     dt = min(0.05, max(0.001, now_clock - visual["last"]))
     visual["last"] = now_clock
+    update_palette_transition(now_clock)
     if audio_meter is not None:
         try:
             level = audio_meter.read()
@@ -1779,6 +1901,22 @@ def update_audio():
     music_active = max(audio_level, max(audio_spectrum, default=0.0)) > 0.03
     if music_active:
         last_music_activity = now_clock
+        visual["had_audio"] = True
+    silence = max(0.0, now_clock - last_music_activity)
+    t = min(1.0, max(0.0, (silence - 3.0) / 2.0))
+    target_retract = t * t * (3.0 - 2.0 * t)
+    if target_retract >= visual["retract"]:
+        visual["retract"] = target_retract
+        visual["return_started"] = None
+    else:
+        if visual.get("return_started") is None:
+            visual["return_started"] = now_clock
+            visual["return_from"] = visual["retract"]
+        progress = min(1.0, (now_clock - visual["return_started"]) / 1.0)
+        eased = progress * progress * (3.0 - 2.0 * progress)
+        visual["retract"] = max(target_retract, visual["return_from"] * (1.0 - eased))
+        if progress >= 1.0:
+            visual["return_started"] = None
     band_gain = 0.70 + 0.40 * state["reactivity"]
     for i, level in enumerate(audio_spectrum):
         if i < 12:
@@ -1814,6 +1952,11 @@ def update_audio():
             if not overlay_error_reported:
                 app.log("Edge overlay frame failed: " + str(exc), "error")
                 overlay_error_reported = True
+    if page_open and display_menu_open:
+        elapsed = now_clock - display_menu_animation["started"]
+        if elapsed < 0.35 and now_clock - display_menu_animation["last"] > 0.05:
+            display_menu_animation["last"] = now_clock
+            send_page()
     if page_open:
         update_audio.page_tick = getattr(update_audio, "page_tick", 0) + 1
         if update_audio.page_tick % 15 == 0 and not active_sliders:

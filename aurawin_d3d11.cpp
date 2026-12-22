@@ -183,11 +183,12 @@ void main(uint3 id:SV_DispatchThreadID) {
     }
     float surge=max(energy,bassBurst*bassNear);
     float protrusion=(maxDepth-idleDepth)*(1.0+2.5*surge)*bumpStrength*lobes;
-    float fillDepth=idleDepth+min(protrusion,min(sw,sh)*0.035);
+    float retract=saturate(peakMeta.z);
+    float fillDepth=lerp(idleDepth+min(protrusion,min(sw,sh)*0.035),0.5,retract);
     float feather=2.0+max(0.0,shape.z)*1.2;
     float fill=1.0-smoothstep(fillDepth-feather,fillDepth+feather,inward);
     if(sdf>0.0) fill=0.0;
-    float mistWidth=max(10.0,shape.y*20.0+shape.z*55.0+cornerGlow*28.0);
+    float mistWidth=max(0.5,(shape.y*20.0+shape.z*55.0+cornerGlow*28.0)*(1.0-retract));
     float mistStrength=max(0.0,shape.z)*(0.26+0.14*max(0.0,shape.y))
         +cornerGlow*(max(0.0,shape.y)*0.12+max(0.0,shape.z)*0.16);
     float mistDistance=max(0.0,inward-fillDepth);
@@ -195,8 +196,9 @@ void main(uint3 id:SV_DispatchThreadID) {
         +exp(-mistDistance/(mistWidth*2.2))*0.28)*mistStrength;
     // Keep haze inside the monitor: it softly finishes the colored band
     // toward the screen interior and never spills outward past the edge.
-    float glowMist=insideMist;
+    float glowMist=insideMist*(1.0-retract);
     float alpha=min(0.96,fill*(0.50+0.12*max(0.0,controls.y)+0.10*energy)+glowMist);
+    alpha*=1.0-smoothstep(0.90,1.0,retract);
     if(motion.z>0.5) {
         float head=frac(timing.x*(0.15+timing.y*0.85));
         if(frac(head-t+1.0)>motion.w) alpha=0.0;
@@ -275,7 +277,7 @@ extern "C" __declspec(dllexport) int __stdcall AuraD3D11Create(void** out, UINT 
 extern "C" __declspec(dllexport) int __stdcall AuraD3D11Draw(void* handle, unsigned char* dib,
     UINT w, UINT h, float inset, float radius, float thickness, float glow, float haze,
     float bumps, float reactivity, float flow, float stretch, float length, float now, float speed,
-    float roundness, float beatPunch, float bassControl, float idle,
+    float roundness, float beatPunch, float bassControl, float idle, float retract,
     const float* colors, const float* spectrum) {
     Renderer* r=(Renderer*)handle; if(!r||!dib||!colors||!spectrum) return E_INVALIDARG;
     HRESULT hr=S_OK; if(r->width!=w||r->height!=h) hr=createSurface(r,w,h); if(FAILED(hr)) return hr;
@@ -310,6 +312,7 @@ extern "C" __declspec(dllexport) int __stdcall AuraD3D11Draw(void* handle, unsig
         p.peaks[i*4+1]=peakLevels[i];
     }
     p.peakMeta[0]=(float)peakCount;
+    p.peakMeta[2]=std::clamp(retract,0.0f,1.0f);
     r->context->UpdateSubresource(r->constants,0,nullptr,&p,0,0);
     r->context->CSSetShader(r->shader,nullptr,0); r->context->CSSetConstantBuffers(0,1,&r->constants);
     r->context->CSSetUnorderedAccessViews(0,1,&r->outputUav,nullptr);
