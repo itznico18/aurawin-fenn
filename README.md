@@ -13,4 +13,9 @@ Plugin by @itznico18 (Discord @nicowookie.)
 - Reads system audio through Core Audio/WASAPI, including a 64-band FFT. Samples the current Windows media-session artwork for the track palette when artwork is available.
 - Includes a CPU renderer fallback if Direct3D 11 cannot initialize.
 
+## What it uses
+
+- It uses Python for the window and the generation of the halo and the window name is Python.
+- Caution! If you scroll over 60 FPS, it might use more of your system resources so keep it at 60 recommended.
+
 Thanks for using our plugin!
