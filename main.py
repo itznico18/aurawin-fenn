@@ -1738,9 +1738,23 @@ def refresh_media():
             send_page()
 
 
+def pump_messages():
+    """Answer Windows messages so the overlay is never flagged 'Not Responding'."""
+    if os.name != "nt":
+        return
+    msg = ctypes.wintypes.MSG()
+    user32 = ctypes.windll.user32
+    for _ in range(100):  # capped so a message flood can't stall the plugin
+        if not user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):  # PM_REMOVE
+            break
+        user32.TranslateMessage(ctypes.byref(msg))
+        user32.DispatchMessageW(ctypes.byref(msg))
+
+
 @app.every(1.0 / 120.0)
 def update_audio():
     global audio_level, audio_spectrum, overlay_error_reported, audio_error_reported, spectrum_error_reported, last_music_activity
+    pump_messages()
     now_clock = time.monotonic()
     dt = min(0.05, max(0.001, now_clock - visual["last"]))
     visual["last"] = now_clock
