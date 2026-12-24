@@ -71,6 +71,8 @@ media_status_time = 0.0
 
 audio_meter = None
 audio_spectrum_capture = None
+active_audio_device_id = None
+last_audio_device_check = 0.0
 audio_spectrum = [0.0] * 64
 smoothed_spectrum = [0.0] * 64
 halo_raw = [0.0] * 64
@@ -522,6 +524,104 @@ class LoopbackSpectrumCapture:
             bands[band] = normalized ** 1.3 * min(1.0, magnitude / sensitivity)
         self.bass_peak = max(self.bass_peak, max(bands[:12]))
         self.spectrum = bands
+
+
+def get_default_output_device_id():
+    """Return the stable Core Audio ID of the current multimedia render endpoint."""
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.wintypes.DWORD]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoUninitialize.argtypes = []
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole32.CoTaskMemFree.restype = None
+
+    # RPC_E_CHANGED_MODE means this thread already has a COM apartment;
+    # COM calls are still valid there, but we must not uninitialize it.
+    hr_init = ole32.CoInitializeEx(None, 0)
+    changed_mode = (hr_init & 0xFFFFFFFF) == 0x80010106
+    if hr_init < 0 and not changed_mode:
+        return None
+
+    enumerator = None
+    device = None
+    id_ptr = ctypes.c_void_p()
+    try:
+        enum_out = ctypes.c_void_p()
+        LoopbackSpectrumCapture._create_instance(
+            ole32,
+            SystemAudioMeter.CLSID_ENUMERATOR,
+            SystemAudioMeter.IID_ENUMERATOR,
+            ctypes.byref(enum_out),
+        )
+        enumerator = enum_out
+
+        device_out = ctypes.c_void_p()
+        get_default = SystemAudioMeter._method(
+            enumerator, 4, ctypes.c_long,
+            [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)],
+        )
+        hr = get_default(enumerator, 0, 1, ctypes.byref(device_out))
+        if hr < 0 or not device_out.value:
+            return None
+        device = device_out
+
+        get_id = SystemAudioMeter._method(
+            device, 5, ctypes.c_long,
+            [ctypes.POINTER(ctypes.c_void_p)],
+        )
+        hr = get_id(device, ctypes.byref(id_ptr))
+        if hr < 0 or not id_ptr.value:
+            return None
+        return ctypes.wstring_at(id_ptr.value)
+    except Exception:
+        return None
+    finally:
+        if id_ptr.value:
+            ole32.CoTaskMemFree(id_ptr)
+        if device:
+            SystemAudioMeter._release(device)
+        if enumerator:
+            SystemAudioMeter._release(enumerator)
+        if hr_init >= 0:
+            ole32.CoUninitialize()
+
+
+def restart_audio_devices():
+    """Recreate both Core Audio readers so they bind to the new default endpoint."""
+    global audio_meter, audio_spectrum_capture
+    global audio_level, audio_spectrum, smoothed_spectrum
+    global audio_error_reported, spectrum_error_reported
+
+    old_capture = audio_spectrum_capture
+    audio_spectrum_capture = None
+    if old_capture is not None:
+        old_capture.close()
+
+    old_meter = audio_meter
+    audio_meter = None
+    if old_meter is not None:
+        try:
+            old_meter.close()
+        except Exception as exc:
+            app.log("Old audio meter cleanup failed: " + str(exc), "warn")
+
+    audio_level = 0.0
+    audio_spectrum = [0.0] * 64
+    smoothed_spectrum = [0.0] * 64
+
+    try:
+        audio_meter = SystemAudioMeter()
+        audio_error_reported = False
+    except Exception as exc:
+        app.log("Audio meter restart failed: " + str(exc), "warn")
+
+    try:
+        audio_spectrum_capture = LoopbackSpectrumCapture()
+        audio_spectrum_capture.start()
+        spectrum_error_reported = False
+    except Exception as exc:
+        audio_spectrum_capture = None
+        app.log("WASAPI restart failed: " + str(exc), "warn")
 
 
 class RECT(ctypes.Structure):
@@ -2028,6 +2128,22 @@ def pump_messages():
 @app.every(1.0 / 120.0)
 def update_audio():
     global audio_level, audio_spectrum, overlay_error_reported, audio_error_reported, spectrum_error_reported, last_music_activity
+    global active_audio_device_id, last_audio_device_check
+
+    # Poll at 2 Hz rather than on every render tick. A changed endpoint causes
+    # both readers to be recreated, which releases the old WASAPI endpoint.
+    poll_now = time.monotonic()
+    if poll_now - last_audio_device_check >= 0.5:
+        last_audio_device_check = poll_now
+        current_device_id = get_default_output_device_id()
+        if current_device_id is not None:
+            if active_audio_device_id is None:
+                active_audio_device_id = current_device_id
+            elif current_device_id != active_audio_device_id:
+                active_audio_device_id = current_device_id
+                app.log("Default playback device changed; restarting audio capture.", "info")
+                restart_audio_devices()
+
     pump_messages()
     now_clock = time.monotonic()
     dt = min(0.05, max(0.001, now_clock - visual["last"]))
@@ -2130,6 +2246,7 @@ def update_audio():
             send_page()
 
 
+active_audio_device_id = get_default_output_device_id()
 try:
     audio_meter = SystemAudioMeter()
 except Exception as exc:
