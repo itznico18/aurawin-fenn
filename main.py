@@ -18,25 +18,32 @@ app = fenn.Plugin()
 
 DEFAULTS = {
     "enabled": True, "color_mode": "Track palette", "color": "#00E5FF",
-    "saturation": 1.7, "glow": 0.6, "reactivity": 0.85,
-    "bass": 0.8, "vocals": 0.6, "thickness": 3.0, "idle": 0.10,
-    "beat_punch": 0.8, "speed": 0.5, "roundness": 0.35,
-    "haze": 0.5, "bumps": 0.6, "halo_mode": "Ring",
-    "length": 0.6, "pullback": 0.5, "display_mode": "While playing",
-    "performance": "Smooth", "fps": 60, "renderer_version": 3,
+    "saturation": 2.6, "glow": 1.43, "reactivity": 1.35,
+    "bass": 0.8, "vocals": 0.6, "thickness": 3.5, "idle": 0.0,
+    "beat_punch": 1.25, "speed": 0.85, "roundness": 0.8,
+    "haze": 0.3, "bumps": 1.15, "halo_mode": "One stretch",
+    "sparkles": True, "notch_mode": "Around the notch",
+    "length": 0.45, "pullback": 1.0, "display_mode": "While playing",
+    "performance": "Smooth", "fps": 120, "renderer_version": 6,
     "corner_radius": 0, "edge_inset": 0, "disabled_displays": [],
 }
 state = dict(DEFAULTS)
 saved = app.load("settings", {})
-settings_migrated = not isinstance(saved, dict) or int(saved.get("renderer_version", 0) or 0) < 3
+settings_migrated = not isinstance(saved, dict) or int(saved.get("renderer_version", 0) or 0) < 6
 if isinstance(saved, dict):
     state.update({k: v for k, v in saved.items() if k in state})
 if settings_migrated:
     # Move old CPU-renderer defaults to the new hardware renderer profile.
     state["performance"] = "Smooth"
-    state["fps"] = 60
-    state["renderer_version"] = 3
-state["halo_mode"] = "Ring"
+    state["fps"] = 120
+    state["renderer_version"] = 6
+    for _k in ("saturation", "glow", "reactivity", "thickness", "idle", "beat_punch", "speed", "roundness",
+               "haze", "bumps", "length", "pullback", "sparkles", "halo_mode", "notch_mode", "display_mode", "edge_inset", "corner_radius"):
+        state[_k] = DEFAULTS[_k]
+if state["halo_mode"] not in ("Full ring", "One stretch"):
+    state["halo_mode"] = "Full ring"  # older versions saved "Ring"
+if state["notch_mode"] not in ("Through the notch", "Around the notch"):
+    state["notch_mode"] = "Around the notch"
 try:
     state["fps"] = min(120.0, max(8.0, float(state["fps"])))
 except (TypeError, ValueError):
@@ -49,7 +56,7 @@ last_slider_page = 0.0
 media_artwork_capture = None
 media_artwork_track = ""
 SLIDER_IDS = {"glow", "saturation", "thickness", "reactivity", "beat_punch", "speed",
-              "bumps", "roundness", "haze", "idle", "length", "edge_inset",
+              "bumps", "roundness", "haze", "idle", "length", "pullback", "edge_inset",
               "corner_radius", "fps"}
 started = time.monotonic()
 palette = ["#00E5FF", "#7C5CFF", "#FF4FA3", "#FFB347"]
@@ -58,14 +65,16 @@ album_palette_title = ""
 RAINBOW_PALETTE = ["#%02X%02X%02X" % tuple(int(c * 255) for c in colorsys.hsv_to_rgb(i / 7.0, 1.0, 0.5)) for i in range(7)]
 audio_level = 0.0
 last_music_activity = time.monotonic()
+media_status = None  # Windows media session state: 4 = playing, 5 = paused, 3 = stopped, 0 = no session, None = unknown
+media_status_time = 0.0
 
 
 audio_meter = None
 audio_spectrum_capture = None
-active_audio_device_id = None
-last_audio_device_check = 0.0
 audio_spectrum = [0.0] * 64
 smoothed_spectrum = [0.0] * 64
+halo_raw = [0.0] * 64
+halo_spectrum = [0.0] * 64
 visual = {"body": 0.0, "presence": 0.0, "slow_bass": 0.0, "flash": 0.0,
           "beat": 0.0, "flow": 0.0, "flow_v": 0.02, "spin_phase": 0.0, "spin_boost": 0.0, "retract": 0.0, "last": time.monotonic()}
 visual["had_audio"] = False
@@ -515,104 +524,6 @@ class LoopbackSpectrumCapture:
         self.spectrum = bands
 
 
-def get_default_output_device_id():
-    """Return the stable Core Audio ID of the current multimedia render endpoint."""
-    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
-    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.wintypes.DWORD]
-    ole32.CoInitializeEx.restype = ctypes.c_long
-    ole32.CoUninitialize.argtypes = []
-    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
-    ole32.CoTaskMemFree.restype = None
-
-    # RPC_E_CHANGED_MODE means this thread already has a COM apartment;
-    # COM calls are still valid there, but we must not uninitialize it.
-    hr_init = ole32.CoInitializeEx(None, 0)
-    changed_mode = (hr_init & 0xFFFFFFFF) == 0x80010106
-    if hr_init < 0 and not changed_mode:
-        return None
-
-    enumerator = None
-    device = None
-    id_ptr = ctypes.c_void_p()
-    try:
-        enum_out = ctypes.c_void_p()
-        LoopbackSpectrumCapture._create_instance(
-            ole32,
-            SystemAudioMeter.CLSID_ENUMERATOR,
-            SystemAudioMeter.IID_ENUMERATOR,
-            ctypes.byref(enum_out),
-        )
-        enumerator = enum_out
-
-        device_out = ctypes.c_void_p()
-        get_default = SystemAudioMeter._method(
-            enumerator, 4, ctypes.c_long,
-            [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)],
-        )
-        hr = get_default(enumerator, 0, 1, ctypes.byref(device_out))
-        if hr < 0 or not device_out.value:
-            return None
-        device = device_out
-
-        get_id = SystemAudioMeter._method(
-            device, 5, ctypes.c_long,
-            [ctypes.POINTER(ctypes.c_void_p)],
-        )
-        hr = get_id(device, ctypes.byref(id_ptr))
-        if hr < 0 or not id_ptr.value:
-            return None
-        return ctypes.wstring_at(id_ptr.value)
-    except Exception:
-        return None
-    finally:
-        if id_ptr.value:
-            ole32.CoTaskMemFree(id_ptr)
-        if device:
-            SystemAudioMeter._release(device)
-        if enumerator:
-            SystemAudioMeter._release(enumerator)
-        if hr_init >= 0:
-            ole32.CoUninitialize()
-
-
-def restart_audio_devices():
-    """Recreate both Core Audio readers so they bind to the new default endpoint."""
-    global audio_meter, audio_spectrum_capture
-    global audio_level, audio_spectrum, smoothed_spectrum
-    global audio_error_reported, spectrum_error_reported
-
-    old_capture = audio_spectrum_capture
-    audio_spectrum_capture = None
-    if old_capture is not None:
-        old_capture.close()
-
-    old_meter = audio_meter
-    audio_meter = None
-    if old_meter is not None:
-        try:
-            old_meter.close()
-        except Exception as exc:
-            app.log("Old audio meter cleanup failed: " + str(exc), "warn")
-
-    audio_level = 0.0
-    audio_spectrum = [0.0] * 64
-    smoothed_spectrum = [0.0] * 64
-
-    try:
-        audio_meter = SystemAudioMeter()
-        audio_error_reported = False
-    except Exception as exc:
-        app.log("Audio meter restart failed: " + str(exc), "warn")
-
-    try:
-        audio_spectrum_capture = LoopbackSpectrumCapture()
-        audio_spectrum_capture.start()
-        spectrum_error_reported = False
-    except Exception as exc:
-        audio_spectrum_capture = None
-        app.log("WASAPI restart failed: " + str(exc), "warn")
-
-
 class RECT(ctypes.Structure):
     _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
                 ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
@@ -875,6 +786,43 @@ def _extract_art_palette(stream):
         gdip.GdipDisposeImage(image)
 
 
+def _set_media_status(value):
+    global media_status, media_status_time
+    media_status = value
+    media_status_time = time.monotonic()
+
+
+def _read_playback_status(session):
+    """PlaybackStatus of the current media session (4 = playing), or None if it cannot be read."""
+    info = ctypes.c_void_p()
+    try:
+        hr = _com_call(session, 9, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(info))
+        if hr < 0 or not info:
+            return None
+        status = ctypes.c_int(-1)
+        hr = _com_call(info, 7, ctypes.c_long, [ctypes.POINTER(ctypes.c_int)], ctypes.byref(status))
+        if hr < 0 or not 0 <= status.value <= 5:
+            return None
+        return status.value
+    except Exception:
+        return None
+    finally:
+        _com_release(info)
+
+
+def halo_wanted():
+    """Should the light be shown right now (for the 'While playing' setting)?"""
+    if state["display_mode"] == "Always":
+        return True
+    if media_status is not None and time.monotonic() - media_status_time < 6.0:
+        if media_status == 4:
+            return True
+        if media_status in (0, 3, 5, 1):
+            return False
+    # Unknown (no media-session information): fall back to recent music on the output
+    return time.monotonic() - last_music_activity < 4.0
+
+
 def read_windows_media_artwork(known_track=""):
     """Read the current Windows media session and extract its album-art palette."""
     global _winrt
@@ -916,7 +864,9 @@ def read_windows_media_artwork(known_track=""):
         session = ctypes.c_void_p()
         hr = _com_call(manager, 6, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(session))
         if hr < 0 or not session:
+            _set_media_status(0)
             return None
+        _set_media_status(_read_playback_status(session))
         operation = ctypes.c_void_p()
         hr = _com_call(session, 7, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(operation))
         if hr < 0:
@@ -1262,13 +1212,19 @@ class EdgeOverlayManager:
         self.user32 = ctypes.windll.user32
         self.gpu_api = None
         try:
-            dll = os.path.join(os.path.dirname(__file__), "aurawin_d3d11_v36.dll")
+            dll = os.path.join(os.path.dirname(__file__), "aurawin_d3d11_v41.dll")
             api = ctypes.WinDLL(dll)
             api.AuraD3D11Create.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.wintypes.UINT, ctypes.wintypes.UINT]
             api.AuraD3D11Create.restype = ctypes.c_long
+            # 16 look settings, retract, pill left/top/right/bottom, pill gap, sparkles
             api.AuraD3D11Draw.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ubyte),
-                ctypes.wintypes.UINT, ctypes.wintypes.UINT] + [ctypes.c_float] * 16 + [
+                ctypes.wintypes.UINT, ctypes.wintypes.UINT] + [ctypes.c_float] * 23 + [
                 ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float)]
+            api.AuraMeasurePill.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                            ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
+            api.AuraMeasurePill.restype = ctypes.c_int
+            api.AuraD3D11LastError.argtypes = [ctypes.c_char_p, ctypes.wintypes.UINT]
+            api.AuraD3D11LastError.restype = None
             api.AuraD3D11Draw.restype = ctypes.c_long
             api.AuraD3D11Destroy.argtypes = [ctypes.c_void_p]
             api.AuraD3D11Destroy.restype = None
@@ -1307,7 +1263,9 @@ class EdgeOverlayManager:
                     self.gpu_api.AuraD3D11AdapterName(context, adapter_name, len(adapter_name))
                     app.log("Direct3D 11 compute renderer initialized on " + adapter_name.value, "info")
                 else:
-                    app.log("Direct3D 11 initialization failed (HRESULT %08X); using CPU renderer" % (hr & 0xFFFFFFFF), "warn")
+                    detail = ctypes.create_string_buffer(1024)
+                    self.gpu_api.AuraD3D11LastError(detail, 1024)
+                    app.log("Direct3D 11 initialization failed (HRESULT %08X); using CPU renderer. %s" % (hr & 0xFFFFFFFF, detail.value.decode("ascii", "ignore")), "warn")
         if changed and page_open:
             send_page()
 
@@ -1417,8 +1375,7 @@ class EdgeOverlayManager:
         if now - self.last_monitor_scan >= 1.0:
             self._sync_monitors()
         activity = max(level, visual["presence"], max(smoothed_spectrum, default=0.0))
-        enabled = state["enabled"] and visual["retract"] < 0.999 and (state["display_mode"] == "Always"
-            or track["playing"] or visual["had_audio"] or activity > 0.004)
+        enabled = state["enabled"] and visual["retract"] < 0.999 and halo_wanted()
         if not enabled:
             if self.visible:
                 for overlay in self.windows.values():
@@ -1533,6 +1490,80 @@ class EdgeOverlayManager:
                     overlay.pixel(x, y, colors[idx], alpha)
             overlay.present(apply_halo_retraction(overlay))
 
+    # ---- notch ("pill") handling ----
+    def _fenn_window(self, now):
+        """Fenn's own overlay window (the notch pill lives in it). Cached, looked up again once a second."""
+        if now - getattr(self, "_taskbar_checked", -9.0) >= 0.25:
+            self._taskbar_checked = now
+            self._keep_above_taskbar()
+        if now - getattr(self, "_fenn_checked", -9.0) >= 1.0:
+            self._fenn_checked = now
+            u = self.user32
+            u.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+            u.FindWindowW.restype = ctypes.c_void_p
+            u.IsWindowVisible.argtypes = [ctypes.c_void_p]
+            hwnd = u.FindWindowW("Window Class", "Fenn")
+            self._fenn_hwnd = hwnd if hwnd and u.IsWindowVisible(hwnd) else None
+            if self._fenn_hwnd:
+                self._keep_under_fenn()
+        return getattr(self, "_fenn_hwnd", None)
+
+    def _keep_above_taskbar(self):
+        """The taskbar raises itself when clicked and would hide the bottom edge of the light; put the light back on top."""
+        u = self.user32
+        u.GetWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        u.GetWindow.restype = ctypes.c_void_p
+        u.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int, ctypes.wintypes.UINT]
+        buf = ctypes.create_unicode_buffer(64)
+        raised = False
+        for overlay in self.windows.values():
+            if not overlay.hwnd:
+                continue
+            w = u.GetWindow(overlay.hwnd, 3)  # GW_HWNDPREV
+            n = 0
+            while w and n < 400:
+                if u.GetClassNameW(w, buf, 64) and buf.value in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+                    u.SetWindowPos(overlay.hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+                    raised = True
+                    break
+                w = u.GetWindow(w, 3)
+                n += 1
+        if raised and getattr(self, "_fenn_hwnd", None):
+            self._keep_under_fenn()
+
+    def _keep_under_fenn(self):
+        """Keep our light directly below Fenn's window so its pill always covers the light, never the other way round."""
+        u = self.user32
+        u.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        u.GetWindowLongW.restype = ctypes.c_long
+        if not (u.GetWindowLongW(self._fenn_hwnd, -20) & 0x8):
+            return  # Fenn is not topmost: placing ourselves after it would drop us behind every window
+        u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int, ctypes.wintypes.UINT]
+        for overlay in self.windows.values():
+            if overlay.hwnd:
+                u.SetWindowPos(overlay.hwnd, self._fenn_hwnd, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+
+    def _measure_pill(self, overlay, now):
+        """Pill rectangle (left, top, right, bottom) in this display's pixels, read from Fenn's own window, or None."""
+        hwnd = self._fenn_window(now)
+        if not hwnd or self.gpu_api is None:
+            return getattr(overlay, "pill", None) if now - getattr(overlay, "pill_time", -9.0) < 0.6 else None
+        mon = overlay.monitor
+        strip_w = min(mon["w"], 1100) & ~1
+        left = mon["x"] + (mon["w"] - strip_w) // 2
+        out = (ctypes.c_float * 4)()
+        ok = self.gpu_api.AuraMeasurePill(hwnd, left, mon["y"], strip_w, min(64, mon["h"]), out)
+        if ok:
+            x0 = left - mon["x"]
+            overlay.pill = (out[0] + x0, out[1], out[2] + x0, out[3])
+            overlay.pill_time = now
+            return overlay.pill
+        # A reading can fail for a frame; keep the last pill for a moment instead of letting the light jump in.
+        return overlay.pill if getattr(overlay, "pill", None) and now - overlay.pill_time < 0.6 else None
+
     def _render_gpu(self, now):
         if not self.gpu_api or not self.windows or any(not o.gpu_context.value for o in self.windows.values()):
             return False
@@ -1542,15 +1573,27 @@ class EdgeOverlayManager:
             color = rendered_color(sample_palette(palette_colors, i / 4.0), True)
             r, g, b = rgb(color)
             rgba[i * 4:i * 4 + 4] = (r / 255.0, g / 255.0, b / 255.0, 1.0)
-        spectrum = (ctypes.c_float * 64)(*smoothed_spectrum)
+        spectrum = (ctypes.c_float * 64)(*halo_spectrum)
         stretch = 1.0 if state["halo_mode"] == "One stretch" else 0.0
+        around = state["notch_mode"] == "Around the notch"
+        if not around:
+            self._fenn_window(now)  # "through the notch" still keeps the light under the pill
+        sparkles = 1.0 if state["sparkles"] else 0.0
         for overlay in self.windows.values():
             out = ctypes.cast(overlay.bits, ctypes.POINTER(ctypes.c_ubyte))
+            nl = nt = nr = nb = 0.0
+            if around:
+                pill = self._measure_pill(overlay, now)
+                if pill:
+                    # A couple of pixels inside the pill: its own edge covers the light there, so no gap shows.
+                    nl, nr, nb = pill[0] + 2.0, pill[2] - 2.0, pill[3] - 2.0
+                    nt = -200.0 if pill[1] <= 1.0 else pill[1] + 2.0
             hr = self.gpu_api.AuraD3D11Draw(overlay.gpu_context, out, overlay.width, overlay.height,
                 state["edge_inset"], state["corner_radius"], state["thickness"], state["glow"],
                 state["haze"], state["bumps"], state["reactivity"], visual["flow"], stretch,
                 state["length"], now, state["speed"], state["roundness"],
-                visual["beat"] * state["beat_punch"], state["bass"], state["idle"], rgba, spectrum)
+                visual["beat"] * state["beat_punch"], state["bass"], state["idle"], 0.0,
+                nl, nt, nr, nb, 0.0, sparkles, rgba, spectrum)
             if hr < 0:
                 app.log("Direct3D 11 frame failed (HRESULT %08X); switching to CPU renderer" % (hr & 0xFFFFFFFF), "warn")
                 overlay.gpu_api.AuraD3D11Destroy(overlay.gpu_context)
@@ -1677,11 +1720,12 @@ def control(kind, i, value, label=None, **kw):
 
 
 def send_tile():
-    status = "Halo on" if state["enabled"] else "Halo off"
-    send({"type": "tile", "view": fenn.row([
-        fenn.icon("waveform", size=20, color=chosen_palette()[0] if state["enabled"] else "dim"),
-        fenn.column([fenn.text("AuraWin", size="body"), fenn.text(status, size="small", color="dim")], gap=1),
-    ], gap=8, align="center")})
+    status = "On" if state["enabled"] else "Off"
+    # Small tile (44x44): icon over a tiny status word, so it fits next to the other notch plugins.
+    send({"type": "tile", "view": fenn.column([
+        fenn.icon("waveform", size=20, color=chosen_palette()[0] if state["enabled"] else "dim", tooltip="AuraWin: halo " + status.lower()),
+        fenn.text(status, size="small", color="dim"),
+    ], gap=1, align="center", justify="center")})
 
 
 def section(title):
@@ -1795,6 +1839,14 @@ def send_page():
         slider("Haze", "haze", 0, 1.43),
         slider("Idle glow", "idle", 0, 1.29),
         slider("One-stretch length", "length", 0, 1),
+        slider("Pull-back on quiet moments", "pullback", 0, 1),
+        section("Halo"),
+        fenn.row([text("Style", "small"), fenn.spacer(), control("chips", "halo_mode", state["halo_mode"], options=["Full ring", "One stretch"])], align="center", gap=8),
+        fenn.row([text("Sparkles: tiny sharp white glints on the light", "small"), fenn.spacer(), fenn.toggle("sparkles", state["sparkles"])], align="center", gap=8),
+        fenn.row([text("Show", "small"), fenn.spacer(), control("chips", "display_mode", state["display_mode"], options=["While playing", "Always"])], align="center", gap=8),
+        section("Notch"),
+        fenn.row([text("Light goes", "small"), fenn.spacer(), control("chips", "notch_mode", state["notch_mode"], options=["Through the notch", "Around the notch"])], align="center", gap=8),
+        fenn.text("Through: the Fenn pill simply covers the light. Around: the light wraps round the pill as it grows and shrinks.", size="small", color="dim", wrap=True),
         section("Screen edge"),
         slider("Edge inset", "edge_inset", 0, 286, 1),
         slider("Screen corner radius", "corner_radius", 0, 571, 1),
@@ -1837,12 +1889,13 @@ def event(msg):
     if eid in ("previous", "next", "play_pause") and kind == "click":
         media_key({"previous": 0xB1, "next": 0xB0, "play_pause": 0xB3}[eid])
     elif kind in ("change", "commit", "submit") and eid in state:
-        if eid == "enabled" and isinstance(value, bool):
+        if eid in ("enabled", "sparkles") and isinstance(value, bool):
             state[eid] = value
         elif eid in ("color_mode", "halo_mode", "display_mode", "performance"):
             if isinstance(value, dict):
                 value = value.get("label", value)
-            if value in {"Track palette", "Rainbow", "Single color", "Ring", "One stretch", "Always", "While playing", "Smooth", "Balanced", "Saver"}:
+            if value in {"Track palette", "Rainbow", "Single color", "Full ring", "One stretch", "Always", "While playing", "Smooth", "Balanced", "Saver",
+                         "Through the notch", "Around the notch"}:
                 state[eid] = value
         elif eid == "color" and kind in ("change", "submit", "commit"):
             if isinstance(value, str) and re.fullmatch(r"#?[0-9a-fA-F]{6}", value.strip()):
@@ -1879,7 +1932,7 @@ def event(msg):
         send_page()
 
 
-for event_id in ("previous", "play_pause", "next", "refresh", "enabled", "color_mode", "color", "display_mode", "glow", "saturation", "thickness", "roundness", "haze", "bumps", "speed", "length", "reactivity", "idle", "beat_punch", "performance", "fps", "edge_inset", "corner_radius"):
+for event_id in ("previous", "play_pause", "next", "refresh", "enabled", "color_mode", "color", "display_mode", "glow", "saturation", "thickness", "roundness", "haze", "bumps", "speed", "length", "pullback", "reactivity", "idle", "beat_punch", "performance", "fps", "edge_inset", "corner_radius", "halo_mode", "sparkles", "notch_mode"):
     app.on(event_id)(event)
 
 
@@ -1975,22 +2028,6 @@ def pump_messages():
 @app.every(1.0 / 120.0)
 def update_audio():
     global audio_level, audio_spectrum, overlay_error_reported, audio_error_reported, spectrum_error_reported, last_music_activity
-    global active_audio_device_id, last_audio_device_check
-
-    # Poll at 2 Hz rather than on every render tick. A changed endpoint causes
-    # both readers to be recreated, which releases the old WASAPI endpoint.
-    poll_now = time.monotonic()
-    if poll_now - last_audio_device_check >= 0.5:
-        last_audio_device_check = poll_now
-        current_device_id = get_default_output_device_id()
-        if current_device_id is not None:
-            if active_audio_device_id is None:
-                active_audio_device_id = current_device_id
-            elif current_device_id != active_audio_device_id:
-                active_audio_device_id = current_device_id
-                app.log("Default playback device changed; restarting audio capture.", "info")
-                restart_audio_devices()
-
     pump_messages()
     now_clock = time.monotonic()
     dt = min(0.05, max(0.001, now_clock - visual["last"]))
@@ -2034,6 +2071,7 @@ def update_audio():
         if progress >= 1.0:
             visual["return_started"] = None
     band_gain = 0.70 + 0.40 * state["reactivity"]
+    halo_gain = 0.6 + 1.2 * state["reactivity"]
     for i, level in enumerate(audio_spectrum):
         if i < 12:
             band_scale = 1.0 + state["bass"] * 0.20
@@ -2046,6 +2084,19 @@ def update_audio():
         # edge bounces, then ease back slowly after playback becomes silent.
         rate = 18.0 if target > smoothed_spectrum[i] else (4.0 if music_active else 1.6)
         smoothed_spectrum[i] += (target - smoothed_spectrum[i]) * min(1.0, dt * rate)
+        # The light itself uses the Windows app's own easing: snap up with the sound, ease back down.
+        halo_target = min(1.0, max(0.0, level * halo_gain)) if music_active else 0.0
+        halo_rate = 60.0 if halo_target > halo_raw[i] else 6.0
+        halo_raw[i] += (halo_target - halo_raw[i]) * (1.0 - math.exp(-dt * halo_rate))
+    # ...then two passes of a 5-tap blur so the bands merge into soft, flowing blobs.
+    _src = halo_raw
+    for _pass in range(2):
+        _out = [0.0] * 64
+        for i in range(64):
+            _out[i] = (_src[max(0, i - 2)] + 4.0 * _src[max(0, i - 1)] + 6.0 * _src[i]
+                       + 4.0 * _src[min(63, i + 1)] + _src[min(63, i + 2)]) / 16.0
+        _src = _out
+    halo_spectrum[:] = _src
     bass = sum(smoothed_spectrum[:12]) / 12.0
     onset = max(0.0, max(bass, bass_peak) - visual["slow_bass"])
     visual["slow_bass"] += (max(bass, bass_peak) - visual["slow_bass"]) * min(1.0, dt * 3.5)
@@ -2079,7 +2130,6 @@ def update_audio():
             send_page()
 
 
-active_audio_device_id = get_default_output_device_id()
 try:
     audio_meter = SystemAudioMeter()
 except Exception as exc:
