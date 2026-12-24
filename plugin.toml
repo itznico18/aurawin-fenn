@@ -6,5 +6,5 @@ mode = "live"
 run = ["python", "main.py"]
 version = "1.12.9"
 description = "AuraWin rebuilt as a Fenn plugin with an audio-reactive glow around the screen edges."
-author = "AuraWin"
+author = "nico/vernonn"
 page_size = [536, 420]
