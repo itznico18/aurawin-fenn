@@ -1,10 +1,10 @@
-id = "aurawin"
+id = "aurawin-1129"
 name = "AuraWin"
 icon = "waveform"
 size = "wide"
 mode = "live"
 run = ["python", "main.py"]
-version = "1.12.8"
+version = "1.12.9"
 description = "AuraWin rebuilt as a Fenn plugin with an audio-reactive glow around the screen edges."
 author = "AuraWin"
 page_size = [536, 420]
